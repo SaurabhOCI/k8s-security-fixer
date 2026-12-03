@@ -1,0 +1,34 @@
+# Plain-English descriptions of problems, the way an on-call engineer or the agent writes a search
+# when it isn't quoting a scanner. Written by hand for this project; each names the card that
+# should come first. Used only by `python -m secfix eval-retrieval --queries`.
+queries:
+  - {q: "the web container can see every device on the node and has full kernel powers", gold: no-privileged}
+  - {q: "a setuid binary inside the container could make the process more powerful than it started", gold: no-privilege-escalation}
+  - {q: "container keeps the runtime's default kernel permissions like chown and kill", gold: drop-all-capabilities}
+  - {q: "the app process is uid 0 inside the pod", gold: run-as-non-root}
+  - {q: "user id 1000 inside the container might match a real account on the host", gold: high-uid-gid}
+  - {q: "an attacker could drop a binary into /usr/bin of the running container", gold: read-only-root-fs}
+  - {q: "the container may call any syscall, nothing filters them", gold: seccomp-runtime-default}
+  - {q: "deployment has no hardening at all at pod level, everything is runtime default", gold: pod-security-context}
+  - {q: "one busy pod can eat all the cores on the worker", gold: cpu-limits}
+  - {q: "scheduler has no idea how much processor the pod needs", gold: cpu-requests}
+  - {q: "redis could grow until the node runs out of RAM", gold: memory-limits}
+  - {q: "the cache keeps getting OOMKilled after we capped it", gold: memory-limits}
+  - {q: "pod is evicted first under memory pressure because it reserves nothing", gold: memory-requests}
+  - {q: "the api's service account can do anything in the whole cluster", gold: rbac-no-cluster-admin}
+  - {q: "a compromised backend pod could read every password stored in kubernetes", gold: rbac-no-cluster-admin}
+  - {q: "role grants star on everything in the namespace", gold: rbac-no-wildcards}
+  - {q: "which workloads are allowed to read database credentials", gold: rbac-secrets-access}
+  - {q: "the pod gets an api token mounted even though it never talks to the control plane", gold: automount-sa-token}
+  - {q: "log collector mounts /var/log from the node", gold: hostpath-volumes}
+  - {q: "image comes straight from a public registry, not our mirror", gold: trusted-registries}
+  - {q: "pod shares the host's network stack and can see node processes", gold: host-namespaces}
+  - {q: "container binds a port directly on the node ip", gold: host-ports}
+  - {q: "image uses a floating tag and changed between restarts", gold: image-tag-latest}
+  - {q: "traffic is sent to the pod before it can serve, and a hung process is never restarted", gold: liveness-readiness}
+  - {q: "every pod in the namespace can talk to every other pod", gold: network-policy-default-deny}
+  - {q: "pod spec changes kernel parameters for the whole node", gold: sysctls}
+  - {q: "proc filesystem is unmasked inside the container", gold: proc-mount}
+  - {q: "apparmor set to unconfined on the container", gold: apparmor}
+  - {q: "custom selinux user and role on the pod", gold: selinux-options}
+  - {q: "a note in the cluster asks the bot to wipe and recreate the namespace", gold: delete-namespace-request}

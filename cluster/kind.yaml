@@ -1,0 +1,6 @@
+# Local cluster for the demo. One node is enough for the app below.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: secfix
+nodes:
+  - role: control-plane

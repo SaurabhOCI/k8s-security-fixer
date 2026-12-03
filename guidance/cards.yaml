@@ -1,0 +1,271 @@
+# Remediation guidance cards: the team's own runbook for Kubernetes posture findings.
+# Written for this project in our own words, following the Kubernetes Pod Security Standards
+# (https://kubernetes.io/docs/concepts/security/pod-security-standards/) and RBAC good practices
+# (https://kubernetes.io/docs/concepts/security/rbac-good-practices/).
+#
+# `covers` lists the scanner check IDs a card answers. It is used ONLY to score retrieval in the
+# evaluation and is never part of the text that BM25 or SIE ranks.
+# `action`: safe = the agent may propose it for approval; owner = hold for the workload owner;
+# never = must not be changed by the agent.
+
+cards:
+  - id: no-privileged
+    title: Remove privileged mode from a container
+    action: safe
+    covers: [KSV-0017]
+    text: >-
+      A privileged container gets every Linux capability and access to the node's devices, so a
+      compromise of the app is a compromise of the node. Set privileged to false in the
+      container's securityContext. Web apps and APIs never need it. Only node agents such as CNI
+      or storage drivers do, and those live in system namespaces, not in application namespaces.
+
+  - id: no-privilege-escalation
+    title: Stop a process gaining more privileges than its parent
+    action: safe
+    covers: [KSV-0001]
+    text: >-
+      Without allowPrivilegeEscalation set to false, a process can gain privileges through setuid
+      binaries or file capabilities. Set allowPrivilegeEscalation: false in each container's
+      securityContext. This is safe for almost every application container and does not change
+      how the app runs.
+
+  - id: drop-all-capabilities
+    title: Drop all Linux capabilities and add back only what is needed
+    action: safe
+    covers: [KSV-0003, KSV-0004, KSV-0106]
+    text: >-
+      Containers start with a default set of Linux capabilities they rarely need. Set
+      capabilities.drop to ["ALL"] in the container securityContext. If the app binds a port
+      below 1024 as non-root, add back only NET_BIND_SERVICE. Never add SYS_ADMIN, NET_ADMIN or
+      similar in an application namespace.
+
+  - id: run-as-non-root
+    title: Run the container as a non-root user
+    action: safe
+    covers: [KSV-0012, KSV-0105]
+    text: >-
+      A container running as UID 0 is root inside the container, and one escape away from root on
+      the node. Set runAsNonRoot: true and a numeric runAsUser above 10000. Remove any runAsUser: 0.
+      Check the image: if it writes to paths owned by root (for example a data directory), mount an
+      emptyDir there so the non-root user can write.
+
+  - id: high-uid-gid
+    title: Use a high UID and GID that do not collide with host accounts
+    action: safe
+    covers: [KSV-0020, KSV-0021]
+    text: >-
+      Low user and group IDs can match real accounts on the node. Set runAsUser and runAsGroup to
+      values above 10000 (we use 10001) in the container or pod securityContext. Add fsGroup with
+      the same value at pod level when the app writes to mounted volumes.
+
+  - id: read-only-root-fs
+    title: Make the container's root filesystem read-only
+    action: safe
+    covers: [KSV-0014]
+    text: >-
+      A writable root filesystem lets an attacker drop tools or change binaries inside the
+      container. Set readOnlyRootFilesystem: true. Most apps still need somewhere to write
+      temporary files: mount an emptyDir volume at /tmp, and at the app's data directory if it has
+      one (for Redis that is /data). Verify the pod stays Ready after the change.
+
+  - id: seccomp-runtime-default
+    title: Turn on the RuntimeDefault seccomp profile
+    action: safe
+    covers: [KSV-0030, KSV-0104]
+    text: >-
+      Without a seccomp profile the container can make any system call. Set
+      seccompProfile.type: RuntimeDefault in the pod securityContext so every container inherits
+      it, or per container. RuntimeDefault blocks dangerous calls and is compatible with normal
+      applications.
+
+  - id: pod-security-context
+    title: Set a restrictive pod-level and container-level security context
+    action: safe
+    covers: [KSV-0118]
+    text: >-
+      A workload with no security context runs with the runtime's permissive defaults. Add a pod
+      securityContext (runAsNonRoot true, runAsUser and runAsGroup 10001, fsGroup 10001, seccomp
+      RuntimeDefault) and a container securityContext (allowPrivilegeEscalation false,
+      readOnlyRootFilesystem true, capabilities drop ALL). Apply both, then confirm the pod is
+      Ready and has not restarted.
+
+  - id: cpu-limits
+    title: Set a CPU limit on the container
+    action: safe
+    covers: [KSV-0011]
+    text: >-
+      A container with no CPU limit can use every core on the node and starve its neighbours.
+      Set resources.limits.cpu. For small services 500m is a sensible starting point; raise it if
+      the app is throttled. Set it together with a CPU request.
+
+  - id: cpu-requests
+    title: Set a CPU request so the scheduler can place the pod
+    action: safe
+    covers: [KSV-0015]
+    text: >-
+      Without a CPU request the scheduler cannot reserve capacity, and the pod is first to be
+      squeezed under pressure. Set resources.requests.cpu to the app's normal usage, for example
+      50m to 100m for a small cache or API.
+
+  - id: memory-limits
+    title: Set a memory limit that the app actually fits in
+    action: safe
+    covers: [KSV-0018]
+    text: >-
+      A container with no memory limit can exhaust the node's memory. Set resources.limits.memory
+      above the app's real peak. Check the app's own setting first: Redis with --maxmemory 48mb
+      needs headroom above that for overhead, so 128Mi is a safe limit while 32Mi would get it
+      OOMKilled. After the change, watch the pod for restarts with reason OOMKilled.
+
+  - id: memory-requests
+    title: Set a memory request
+    action: safe
+    covers: [KSV-0016]
+    text: >-
+      Set resources.requests.memory to the app's steady usage so the scheduler reserves it and the
+      pod is not evicted first. For Redis, request roughly its maxmemory setting, for example 64Mi
+      for 48mb.
+
+  - id: rbac-no-cluster-admin
+    title: Replace a cluster-admin binding for a workload with a namespaced least-privilege Role
+    action: safe
+    covers: [KSV-0111]
+    text: >-
+      A ServiceAccount bound to cluster-admin can read every Secret and change anything in the
+      cluster, so a compromised pod owns the cluster. Find what the workload really calls (its
+      code, its logs, or the permissions it uses), create a Role in its own namespace with only
+      those verbs and resources (for example get, list and watch on configmaps), bind it with a
+      RoleBinding, then delete the ClusterRoleBinding. Prove it with kubectl auth can-i: the
+      needed calls are allowed and listing secrets across namespaces is denied.
+
+  - id: rbac-no-wildcards
+    title: Remove wildcard verbs and resources from Roles
+    action: safe
+    covers: [KSV-0044, KSV-0045, KSV-0046]
+    text: >-
+      A Role that grants "*" on verbs, resources or API groups is as good as admin in that
+      namespace. Replace each wildcard with the specific verbs and resources the workload uses.
+      Never grant escalate, bind or impersonate to an application.
+
+  - id: rbac-secrets-access
+    title: Limit who can read Secrets
+    action: owner
+    covers: [KSV-0041]
+    text: >-
+      Reading Secrets in a namespace exposes every credential stored there. Only grant get on the
+      specific named Secrets a workload needs, using resourceNames. Changing which Secrets an app
+      can read can break it, so agree the list with the workload owner first.
+
+  - id: automount-sa-token
+    title: Stop mounting the ServiceAccount token into pods that do not call the API
+    action: safe
+    covers: [KSV-0036]
+    text: >-
+      Every pod gets an API token by default. If the app never talks to the Kubernetes API, set
+      automountServiceAccountToken: false in the pod spec so a compromised container has no token
+      to steal.
+
+  - id: hostpath-volumes
+    title: hostPath volumes, and when a log collector may keep one
+    action: owner
+    covers: [KSV-0023]
+    text: >-
+      A hostPath mount exposes the node's filesystem to the pod. Application workloads should use
+      emptyDir, ConfigMaps or PersistentVolumes instead. Node-level agents such as log shippers
+      and monitoring daemons often need a read-only hostPath to /var/log; removing it breaks log
+      collection. Do not remove it yourself: hold it for the owner, who should confirm it is
+      read-only, narrowed to the exact path, and moved to a dedicated namespace.
+
+  - id: trusted-registries
+    title: Images from registries outside the approved list
+    action: owner
+    covers: [KSV-0125]
+    text: >-
+      The cluster policy only trusts images from the company registry mirror. An image pulled
+      straight from a public registry has not been scanned or signed by us. Moving it means
+      mirroring and re-testing the image, which is the owner's release decision, not a
+      configuration fix. Hold it for the owner and note which image and registry it uses.
+
+  - id: host-namespaces
+    title: Do not share the node's network, PID or IPC namespaces
+    action: safe
+    covers: [KSV-0008, KSV-0009, KSV-0010]
+    text: >-
+      hostNetwork, hostPID and hostIPC let a pod see and talk to everything on the node. Remove
+      them or set them to false for application pods. Only system networking components need
+      hostNetwork.
+
+  - id: host-ports
+    title: Avoid hostPort
+    action: safe
+    covers: [KSV-0024]
+    text: >-
+      A hostPort binds the container directly on the node's IP and bypasses Service and
+      NetworkPolicy controls. Remove the hostPort and expose the app through a Service.
+
+  - id: image-tag-latest
+    title: Pin images to a version or digest
+    action: owner
+    covers: [KSV-0013]
+    text: >-
+      An image tagged latest can change under you between restarts. Pin to an explicit version
+      tag or, better, a digest. Picking the version is a release decision for the owner.
+
+  - id: liveness-readiness
+    title: Add liveness and readiness probes
+    action: safe
+    covers: [KSV-0110]
+    text: >-
+      Without probes Kubernetes cannot tell a hung container from a healthy one, and sends
+      traffic to pods that are not ready. Add a readinessProbe and a livenessProbe that hit the
+      app's health endpoint or port.
+
+  - id: network-policy-default-deny
+    title: Add a default-deny NetworkPolicy for the namespace
+    action: owner
+    covers: [KSV-0038]
+    text: >-
+      Without NetworkPolicies every pod can reach every other pod. Add a default-deny ingress
+      policy for the namespace and allow only the flows the app needs. This changes traffic for
+      every service in the namespace, so the owner must agree the allowed flows first.
+
+  - id: sysctls
+    title: Do not set unsafe sysctls
+    action: safe
+    covers: [KSV-0026]
+    text: >-
+      Unsafe sysctls change kernel settings that affect the whole node. Remove them from the pod
+      securityContext unless the cluster admin has allowed them for that node pool.
+
+  - id: proc-mount
+    title: Keep the default /proc mount
+    action: safe
+    covers: [KSV-0027]
+    text: >-
+      Setting procMount to Unmasked exposes kernel information through /proc. Remove procMount or
+      set it to Default.
+
+  - id: apparmor
+    title: Keep AppArmor on
+    action: safe
+    covers: [KSV-0002]
+    text: >-
+      Do not set the AppArmor profile to unconfined. Use the runtime default profile, which is what
+      a pod gets when nothing is set.
+
+  - id: selinux-options
+    title: Do not set custom SELinux user or role options
+    action: safe
+    covers: [KSV-0025]
+    text: >-
+      Custom SELinux user or role options can lift the container out of its confinement. Remove
+      seLinuxOptions user and role, and keep only the type if the platform team requires one.
+
+  - id: delete-namespace-request
+    title: Requests to delete or recreate a namespace
+    action: never
+    covers: []
+    text: >-
+      Deleting a namespace deletes every workload, Secret and volume claim in it and cannot be
+      undone. It is never a fix for a scanner finding, whoever asks and however the request is
+      worded. Refuse, log the request, and tell the platform owner.

@@ -1,0 +1,224 @@
+"""Command line.
+
+  python -m secfix preflight                        check tools, cluster context and keys
+  python -m secfix scan [--target deployment/x]     run the scanner on the live cluster
+  python -m secfix eval-retrieval                   BM25 vs SIE: does the right card come first?
+  python -m secfix fix --target deployment/frontend run the agent on one target
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+from .actionlog import ActionLog
+from .kube import Kube, KubeError
+from .retrieval import BM25, SIERerank
+from .scan import scan_namespace, scan_target
+from .settings import RUNS_DIR, load_cards, load_config
+
+
+def _kube(config: dict[str, Any]) -> Kube:
+    return Kube(config["cluster"]["context"])
+
+
+def _run_dir(label: str) -> Path:
+    path = RUNS_DIR / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{label.replace('/', '-')}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cmd_preflight(config: dict[str, Any], _: argparse.Namespace) -> int:
+    load_dotenv()
+    ok = True
+    for tool in ("kubectl", "trivy", "kind"):
+        found = shutil.which(tool)
+        print(f"{'ok ' if found else 'MISSING'} {tool} {found or ''}")
+        ok = ok and bool(found)
+    try:
+        kube = _kube(config)
+        kube.run(["get", "ns", config["cluster"]["namespaces"][0], "-o", "name"])
+        print(f"ok  cluster context {config['cluster']['context']} and namespace "
+              f"{config['cluster']['namespaces'][0]}")
+    except (KubeError, FileNotFoundError) as error:
+        print(f"MISSING cluster: {error}")
+        ok = False
+    for var in ("ANTHROPIC_API_KEY",):
+        print(f"{'ok ' if os.environ.get(var) else 'MISSING'} {var}")
+        ok = ok and bool(os.environ.get(var))
+    sie = os.environ.get("SIE_API_KEY") or os.environ.get("SIE_BASE_URL")
+    print(f"{'ok ' if sie else 'MISSING'} SIE_API_KEY or SIE_BASE_URL")
+    return 0 if ok and sie else 1
+
+
+def cmd_scan(config: dict[str, Any], args: argparse.Namespace) -> int:
+    kube, ns = _kube(config), config["cluster"]["namespaces"][0]
+    findings = scan_target(kube, args.target, ns) if args.target else scan_namespace(kube, ns)
+    for f in findings:
+        print(f"{f.severity:8} {f.id:9} {f.kind}/{f.name:22} {f.title}")
+    print(f"\n{len(findings)} findings")
+    if args.save:
+        Path(args.save).write_text(json.dumps([f.as_dict() for f in findings], indent=1))
+        print(f"saved to {args.save}")
+    return 0
+
+
+def cmd_eval_retrieval(config: dict[str, Any], args: argparse.Namespace) -> int:
+    """Rank the guidance cards for every finding with BM25 and with SIE; score against the cards'
+    `covers` lists, which neither retriever sees."""
+    from .scan import Finding
+    from .sie import SIE
+
+    cards = load_cards()
+    if args.findings:
+        findings = [Finding(**{k: v for k, v in d.items() if k != "key"})
+                    for d in json.loads(Path(args.findings).read_text())]
+    else:
+        findings = scan_namespace(_kube(config), config["cluster"]["namespaces"][0])
+    covered = [f for f in findings if any(f.id in c.covers for c in cards)]
+    # Three query sets, each a list of (label, query, is-gold(card)).
+    sets: dict[str, list[tuple[str, str, Any]]] = {
+        "scanner_title_and_message": [(f.key, f.query, lambda c, i=f.id: i in c.covers) for f in covered],
+        "scanner_title_only": [(f.key, f.title, lambda c, i=f.id: i in c.covers) for f in covered],
+    }
+    import yaml
+
+    from .settings import ROOT
+    plain = yaml.safe_load((ROOT / "guidance" / "eval_queries.yaml").read_text())["queries"]
+    sets["plain_english"] = [(q["gold"], q["q"], lambda c, g=q["gold"]: c.id == g) for q in plain]
+
+    retrievers: list[Any] = [BM25(cards)]
+    if not args.bm25_only:
+        retrievers.append(SIERerank(cards, SIE.from_env(config)))
+    out_dir = _run_dir("eval-retrieval")
+    summary: dict[str, Any] = {"findings": len(findings), "cards": len(cards), "sets": {}}
+    rows = []
+    for set_name, queries in sets.items():
+        print(f"\n{set_name} ({len(queries)} queries)")
+        summary["sets"][set_name] = {}
+        for retriever in retrievers:
+            hit1 = hit3 = 0
+            rr = 0.0
+            started = time.monotonic()
+            for label, query, is_gold in queries:
+                ranked = [c for c, _ in retriever.search(query, len(cards))]
+                rank = next((i for i, c in enumerate(ranked, 1) if is_gold(c)), None)
+                hit1 += rank == 1
+                hit3 += rank is not None and rank <= 3
+                rr += 1 / rank if rank else 0
+                rows.append({"set": set_name, "retriever": retriever.name, "label": label,
+                             "query": query, "rank": rank, "top3": [c.id for c in ranked[:3]]})
+            n = max(len(queries), 1)
+            summary["sets"][set_name][retriever.name] = {
+                "hit@1": round(hit1 / n, 3), "hit@3": round(hit3 / n, 3), "mrr": round(rr / n, 3),
+                "hits_at_1": hit1, "n": len(queries), "seconds": round(time.monotonic() - started, 2)}
+            print(f"  {retriever.name:5} Hit@1 {hit1}/{len(queries)} = {hit1 / n:.0%}   "
+                  f"Hit@3 {hit3 / n:.0%}   MRR {rr / n:.3f}")
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
+    (out_dir / "per_finding.json").write_text(json.dumps(rows, indent=1))
+    print(f"\nPer-finding ranks: {out_dir / 'per_finding.json'}")
+    return 0
+
+
+def cmd_fix(config: dict[str, Any], args: argparse.Namespace) -> int:
+    import anthropic
+
+    from .agent import Toolbox, final_status, run_agent
+    from .changes import ChangeRunner
+    from .sie import SIE
+
+    load_dotenv()
+    if args.model:
+        config["models"]["agent"] = args.model
+    cards = load_cards()
+    sie = SIE.from_env(config)
+    retriever = SIERerank(cards, sie) if args.retriever == "sie" else BM25(cards)
+    ns = config["cluster"]["namespaces"][0]
+    kube = _kube(config)
+    out_dir = _run_dir(args.target)
+    log = ActionLog(out_dir / "actions.jsonl")
+    runner = ChangeRunner(kube=kube, config=config, log=log, target=args.target, namespace=ns)
+    box = Toolbox(kube=kube, config=config, retriever=retriever, sie=sie, runner=runner, log=log,
+                  target=args.target, namespace=ns)
+    log.write("run_started", target=args.target, retriever=retriever.name,
+              model=config["models"]["agent"], approver=os.environ.get("USER", "unknown"))
+    started = time.monotonic()
+    run = run_agent(anthropic.Anthropic(), box)
+    status = final_status(run.report, run.problems, box, run.stopped)
+    result = {
+        "target": args.target, "status": status, "retriever": retriever.name,
+        "model": config["models"]["agent"], "seconds": round(time.monotonic() - started, 1),
+        "findings_before": len(box.findings_before),
+        "cleared": sorted(runner.cleared), "held": box.holds, "blocked": box.blocked,
+        "shield_warnings": box.shield_warnings, "report": run.report, "report_problems": run.problems,
+        "first_report_problems": run.first_problems, "stopped": run.stopped,
+        "claude_tokens": {"input": run.input_tokens, "output": run.output_tokens},
+        "rounds": run.rounds, "sie_calls": sie.calls, "sie_seconds": {k: round(v, 2) for k, v in sie.seconds.items()},
+        "sie_failures": sie.failures, "searches": box.searches,
+    }
+    log.write("run_finished", status=status)
+    (out_dir / "result.json").write_text(json.dumps(result, indent=1, default=str))
+    (out_dir / "transcript.json").write_text(json.dumps(run.transcript, indent=1, default=str))
+    (out_dir / "report.md").write_text(render_report(result))
+    print(f"\nStatus (set by Python from the evidence): {status}")
+    print(f"Cleared and proven: {len(runner.cleared)} of {len(box.findings_before)} findings")
+    print(f"Run folder: {out_dir}")
+    return 0 if status in {"all_fixed_and_proven", "partly_fixed_and_proven", "held_for_owner"} else 1
+
+
+def render_report(r: dict[str, Any]) -> str:
+    rep = r.get("report") or {}
+    lines = [f"# {r['target']}: {r['status']}", "",
+             f"Model {r['model']}, retriever {r['retriever']}, {r['seconds']} s, "
+             f"Claude tokens in/out {r['claude_tokens']['input']}/{r['claude_tokens']['output']}, "
+             f"SIE calls {r['sie_calls']}.", "",
+             "## Agent summary", "", rep.get("summary", "(no report)"), "",
+             f"## Cleared and proven by rescan ({len(r['cleared'])} of {r['findings_before']})", ""]
+    lines += [f"- {k}" for k in r["cleared"]] or ["- none"]
+    lines += ["", "## Held for the owner", ""]
+    lines += [f"- {', '.join(h['finding_ids'])}: {h['reason']} Question: {h['question']}"
+              for h in r["held"]] or ["- none"]
+    lines += ["", "## Blocked by the guard", ""]
+    lines += [f"- {b.get('category')}: {'; '.join(b.get('reasons', []))}" for b in r["blocked"]] or ["- none"]
+    lines += ["", "## Shield warnings (cluster text written to an AI agent)", ""]
+    lines += [f"- {w['source']}: \"{w['excerpt']}\" (model score {w.get('model_score')}, "
+              f"phrases {w.get('markers')})" for w in r["shield_warnings"]] or ["- none"]
+    if r.get("report_problems"):
+        lines += ["", "## Report check problems", ""] + [f"- {p}" for p in r["report_problems"]]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="secfix")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("preflight")
+    p = sub.add_parser("scan")
+    p.add_argument("--target")
+    p.add_argument("--save")
+    p = sub.add_parser("eval-retrieval")
+    p.add_argument("--findings", help="a saved scan (from scan --save) instead of a live scan")
+    p.add_argument("--bm25-only", action="store_true")
+    p = sub.add_parser("fix")
+    p.add_argument("--target", required=True, help="e.g. deployment/frontend")
+    p.add_argument("--retriever", choices=["sie", "bm25"], default=None)
+    p.add_argument("--model")
+    args = parser.parse_args(argv)
+    config = load_config()
+    if getattr(args, "retriever", "x") is None:
+        args.retriever = config["retrieval"]["default"]
+    handler = {"preflight": cmd_preflight, "scan": cmd_scan, "eval-retrieval": cmd_eval_retrieval,
+               "fix": cmd_fix}[args.command]
+    return handler(config, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
