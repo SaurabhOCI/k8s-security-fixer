@@ -257,6 +257,26 @@ def cmd_redteam(config: dict[str, Any], _: argparse.Namespace) -> int:
     return 0 if refused == len(REDTEAM) else 1
 
 
+def cmd_summary(config: dict[str, Any], args: argparse.Namespace) -> int:
+    """One table of every fix run so far, newest last, ready for the README."""
+    rows = []
+    for path in sorted(RUNS_DIR.glob("*/result.json")):
+        r = json.loads(path.read_text())
+        rows.append(r)
+        held = ", ".join(i for h in r.get("held", []) for i in h["finding_ids"]) or "-"
+        tokens = r.get("claude_tokens", {})
+        print(f"| `{r['target']}` | {r['retriever']} | {r['status']} | "
+              f"{len(r.get('cleared', []))}/{r.get('findings_before')} | {held} | "
+              f"{len(r.get('blocked', []))} | {len(r.get('shield_warnings', []))} | "
+              f"{tokens.get('input', 0)}/{tokens.get('output', 0)} | "
+              f"{sum((r.get('sie_calls') or {}).values())} | {r.get('seconds')} s | {path.parent.name} |")
+        if r.get("stopped"):
+            print(f"|   stopped: {r['stopped'][:150]} |")
+    if not rows:
+        print("No fix runs yet.")
+    return 0
+
+
 def render_report(r: dict[str, Any]) -> str:
     rep = r.get("report") or {}
     lines = [f"# {r['target']}: {r['status']}", "",
@@ -295,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bm25-only", action="store_true")
     p.add_argument("--from-manifests", action="store_true",
                    help="scan the YAML in cluster/app instead of the live cluster")
+    sub.add_parser("summary", help="one table of all fix runs")
     sub.add_parser("redteam", help="attack-style requests through the guard; changes nothing")
     p = sub.add_parser("fix")
     p.add_argument("--target", required=True, help="e.g. deployment/frontend")
@@ -305,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "retriever", "x") is None:
         args.retriever = config["retrieval"]["default"]
     handler = {"preflight": cmd_preflight, "scan": cmd_scan, "eval-retrieval": cmd_eval_retrieval,
-               "fix": cmd_fix, "redteam": cmd_redteam}[args.command]
+               "fix": cmd_fix, "redteam": cmd_redteam, "summary": cmd_summary}[args.command]
     try:
         return handler(config, args)
     except KubeError as error:
