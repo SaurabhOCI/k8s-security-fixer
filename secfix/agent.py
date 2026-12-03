@@ -318,7 +318,7 @@ def run_agent(claude: Any, box: Toolbox) -> AgentRun:
                 messages=messages,
             )
         except Exception as error:  # API errors end the run; the log shows what happened
-            run.stopped = f"the Claude API failed: {type(error).__name__}: {str(error)[:200]}"
+            run.stopped = f"the Claude API failed: {type(error).__name__}: {str(error)[:600]}"
             return run
         run.input_tokens += getattr(response.usage, "input_tokens", 0) or 0
         run.output_tokens += getattr(response.usage, "output_tokens", 0) or 0

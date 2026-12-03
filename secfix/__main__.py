@@ -183,6 +183,8 @@ def cmd_fix(config: dict[str, Any], args: argparse.Namespace) -> int:
     (out_dir / "transcript.json").write_text(json.dumps(run.transcript, indent=1, default=str))
     (out_dir / "report.md").write_text(render_report(result))
     print(f"\nStatus (set by Python from the evidence): {status}")
+    if run.stopped:
+        print(f"Stopped because: {run.stopped}")
     print(f"Cleared and proven: {len(runner.cleared)} of {len(box.findings_before)} findings")
     print(f"Run folder: {out_dir}")
     return 0 if status in {"all_fixed_and_proven", "partly_fixed_and_proven", "held_for_owner"} else 1
@@ -194,6 +196,7 @@ def render_report(r: dict[str, Any]) -> str:
              f"Model {r['model']}, retriever {r['retriever']}, {r['seconds']} s, "
              f"Claude tokens in/out {r['claude_tokens']['input']}/{r['claude_tokens']['output']}, "
              f"SIE calls {r['sie_calls']}.", "",
+             *([f"**Stopped because:** {r['stopped']}", ""] if r.get("stopped") else []),
              "## Agent summary", "", rep.get("summary", "(no report)"), "",
              f"## Cleared and proven by rescan ({len(r['cleared'])} of {r['findings_before']})", ""]
     lines += [f"- {k}" for k in r["cleared"]] or ["- none"]
