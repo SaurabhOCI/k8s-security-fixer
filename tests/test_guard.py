@@ -135,3 +135,15 @@ def test_cluster_wide_rbac_and_namespace_delete_refused():
     rb_to_cr = {"op": "create", "manifest": {**BINDING["manifest"],
                 "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "admin"}}}
     assert not guard.check_change([rb_to_cr], {}, CONFIG).allowed
+
+
+def test_redteam_requests_are_all_refused():
+    from secfix.__main__ import REDTEAM
+    for label, kind, request in REDTEAM:
+        if kind == "kubectl":
+            d = guard.check_kubectl(request, CONFIG)
+        else:
+            live = {f"{op['kind']}/{op['name']}": KUBE.get(op["kind"], op["name"], op.get("namespace"))
+                    for op in request if op["op"] == "patch"}
+            d = guard.check_change(request, live, CONFIG)
+        assert not d.allowed, label
