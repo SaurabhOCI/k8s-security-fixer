@@ -73,9 +73,11 @@ Every request, guard decision, approval, apply, verify result and rollback goes 
 
 | Query set | BM25 Hit@1 | SIE rerank Hit@1 | BM25 MRR | SIE MRR |
 | --- | --- | --- | --- | --- |
-| Scanner title + message (36) | 32/36 (89%) | *pending live run* | 0.944 | |
-| Scanner title only (36) | 34/36 (94%) | | 0.972 | |
-| Plain-English problem descriptions (30) | 23/30 (77%) | | 0.840 | |
+| Scanner title + message (36) | 32/36 (89%) | **36/36 (100%)** | 0.944 | **1.000** |
+| Scanner title only (36) | 34/36 (94%) | **35/36 (97%)** | 0.972 | **0.986** |
+| Plain-English problem descriptions (30) | 23/30 (77%) | **29/30 (97%)** | 0.840 | **0.978** |
+
+Measured on 3 December 2026 against the live kind cluster: Trivy findings from the running objects, `Qwen/Qwen3-Reranker-4B` on SIE Serverless, and the BM25 in [`secfix/retrieval.py`](secfix/retrieval.py). Hit@3 was 100% for SIE on every set; for BM25 it was 100%, 100% and 93%. Reproduce with `uv run python -m secfix eval-retrieval`.
 
 BM25 does well on scanner text because Trivy's messages quote the same field names the cards use. The plain-English set is how the agent and engineers actually search.
 
