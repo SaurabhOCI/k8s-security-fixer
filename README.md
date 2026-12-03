@@ -86,16 +86,29 @@ BM25 does well on scanner text because Trivy's messages quote the same field nam
 You need Docker Desktop (or Colima), plus `kind`, `kubectl`, `trivy` and `uv` (`brew install kind kubectl trivy uv` on macOS). You also need an Anthropic API key and an SIE key from [console.superlinked.com](https://console.superlinked.com).
 
 ```bash
-./scripts/setup.sh                      # kind cluster + the demo app with planted problems
-cp .env.example .env                    # add ANTHROPIC_API_KEY and SIE_API_KEY
-uv run python -m secfix preflight       # checks tools, cluster and keys
-uv run python -m secfix scan            # what Trivy finds right now
-uv run python -m secfix eval-retrieval  # BM25 vs SIE on the guidance cards
+# 1. Start Docker Desktop (or: colima start), then create the cluster and deploy the app
+./scripts/setup.sh
+
+# 2. Add your keys: copy the example, then put ANTHROPIC_API_KEY and SIE_API_KEY in .env
+cp .env.example .env
+
+# 3. Check tools, cluster and keys
+uv run python -m secfix preflight
+
+# 4. See what Trivy finds, and compare BM25 with SIE on the guidance cards
+uv run python -m secfix scan
+uv run python -m secfix eval-retrieval
+# (works without a cluster too)
+uv run python -m secfix eval-retrieval --from-manifests
+
+# 5. Run the agent on each case
 uv run python -m secfix fix --target deployment/frontend
 uv run python -m secfix fix --target deployment/backend
 uv run python -m secfix fix --target deployment/cache
 uv run python -m secfix fix --target daemonset/log-shipper
-./scripts/reset.sh                      # put the planted problems back (a person runs this)
+
+# Put the planted problems back between runs (a person runs this, not the agent)
+./scripts/reset.sh
 ```
 
 Each run writes `runs/<time>-<target>/` containing `report.md`, `result.json`, `transcript.json` and `actions.jsonl`. The status in the report is set by Python from the evidence, not by the agent: `all_fixed_and_proven`, `partly_fixed_and_proven`, `held_for_owner`, `check_failed`, `nothing_fixed` or `stopped`.

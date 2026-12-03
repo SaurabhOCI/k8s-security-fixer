@@ -2,7 +2,7 @@
 name = "k8s-security-fixer"
 version = "0.1.0"
 description = "An agent that fixes Kubernetes security findings on a live cluster, with Superlinked SIE, a plain-code guard, human approval and rescan proof."
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 license = "Apache-2.0"
 dependencies = [
     "anthropic>=0.75",

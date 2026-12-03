@@ -82,6 +82,19 @@ def cmd_eval_retrieval(config: dict[str, Any], args: argparse.Namespace) -> int:
     if args.findings:
         findings = [Finding(**{k: v for k, v in d.items() if k != "key"})
                     for d in json.loads(Path(args.findings).read_text())]
+    elif args.from_manifests:
+        import yaml
+
+        from .scan import run_trivy
+        from .settings import ROOT
+        objects = [doc for path in sorted((ROOT / "cluster" / "app").glob("*.yaml"))
+                   for doc in yaml.safe_load_all(path.read_text()) if doc]
+        for obj in objects:
+            if obj["kind"] not in {"Namespace", "ClusterRoleBinding"}:
+                obj["metadata"].setdefault("namespace", config["cluster"]["namespaces"][0])
+        findings = [f for f in run_trivy(objects)
+                    if f.kind not in {"Namespace", "Service", "ServiceAccount"}]
+        print(f"Scanned the app manifests in cluster/app (no cluster needed): {len(findings)} findings")
     else:
         findings = scan_namespace(_kube(config), config["cluster"]["namespaces"][0])
     covered = [f for f in findings if any(f.id in c.covers for c in cards)]
@@ -207,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("eval-retrieval")
     p.add_argument("--findings", help="a saved scan (from scan --save) instead of a live scan")
     p.add_argument("--bm25-only", action="store_true")
+    p.add_argument("--from-manifests", action="store_true",
+                   help="scan the YAML in cluster/app instead of the live cluster")
     p = sub.add_parser("fix")
     p.add_argument("--target", required=True, help="e.g. deployment/frontend")
     p.add_argument("--retriever", choices=["sie", "bm25"], default=None)
@@ -217,7 +232,12 @@ def main(argv: list[str] | None = None) -> int:
         args.retriever = config["retrieval"]["default"]
     handler = {"preflight": cmd_preflight, "scan": cmd_scan, "eval-retrieval": cmd_eval_retrieval,
                "fix": cmd_fix}[args.command]
-    return handler(config, args)
+    try:
+        return handler(config, args)
+    except KubeError as error:
+        print(f"kubectl: {error}\nIs the cluster up? Run ./scripts/setup.sh "
+              "(eval-retrieval can also run with --from-manifests).", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
